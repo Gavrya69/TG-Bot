@@ -74,14 +74,13 @@ def _video_format_ladder(platform: str, _url: str) -> list[str]:
 def _extractor_args_for(platform: str, *, use_cookies: bool = False) -> dict:
     if platform != "yt":
         return {}
-    # android_vr rejects account cookies. Default tv/web clients now return
-    # SABR-only streams and fail age-restricted videos with "page needs to be
-    # reloaded". mweb and web_creator still give a direct mp4 when cookies are set.
+    # yt-dlp 2026.11.23 chooses clients that still return a direct URL.
+    # android_vr on that release often stops at 360p. The old logged-in
+    # client tv_downgraded answers "The page needs to be reloaded".
+    # mweb/web_creator with account cookies only expose 360p or nothing.
     if use_cookies:
-        return {"youtube": {"player_client": ["mweb", "web_creator"]}}
-    # android/web/tv currently expose only a 360p URL (SABR). android_vr
-    # still returns a direct 1080p H.264 URL without a PO token.
-    return {"youtube": {"player_client": ["android_vr"]}}
+        return {}
+    return {}
 
 
 def _build_opts(platform: str, *, use_cookies: bool = False) -> dict:
