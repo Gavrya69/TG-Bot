@@ -25,34 +25,6 @@ BASE_OPTS = {
     "remote_components": {"ejs:github"},
 }
 
-def _yt_box(limit: int) -> str:
-    """Return the best stream that fits in a square of this many pixels."""
-    return (
-        f"bv*[width<={limit}][height<={limit}]+ba/"
-        f"b[width<={limit}][height<={limit}]"
-    )
-
-
-# Highest frame first, any codec. 1440p vertical is 1440x2560, so a height cap drops it.
-# Later steps only run when the file is over 50 MB.
-YT_FORMATS = [
-    "bv*+ba/b",
-    _yt_box(2560),
-    _yt_box(1920),
-    _yt_box(1280),
-    _yt_box(854),
-    _yt_box(640),
-]
-VIDEO_PLATFORM_OPTIONS = {
-    "tt": [
-        "mp4[height<=1080]",
-        "mp4[height<=720]",
-        "mp4[height<=480]",
-        "mp4[height<=360]",
-        "best",
-    ],
-}
-
 AUDIO_PLATFORM_OPTIONS = {
     "yt": "bestaudio[ext=m4a]/bestaudio/best",
     "tt": "bestaudio/best",
@@ -63,12 +35,6 @@ class SelectStatus(str, Enum):
     OK = "ok"
     TOO_LARGE = "too_large"
     FAILED = "failed"
-
-
-def _video_format_ladder(platform: str, _url: str) -> list[str]:
-    if platform == "yt":
-        return YT_FORMATS
-    return VIDEO_PLATFORM_OPTIONS[platform]
 
 
 def _extractor_args_for(platform: str, *, use_cookies: bool = False) -> dict:
@@ -117,98 +83,54 @@ def _selection_size(formats: list[dict]) -> int | None:
     return total if known else None
 
 
-def _selection_vcodec(formats: list[dict]) -> str | None:
-    for fmt in formats:
-        vcodec = fmt.get("vcodec")
-        if vcodec and vcodec != "none":
-            return vcodec
-    return None
+def is_h264(vcodec: str) -> bool:
+    return vcodec.startswith(("avc", "h264"))
 
 
-def _selection_resolution(formats: list[dict]) -> str | None:
-    for f in formats:
-        if f.get("vcodec") and f.get("vcodec") != "none":
-            return f.get("resolution") or (
-                f"{f['height']}p" if f.get("height") else None
-            )
-    return formats[0].get("resolution") if formats else None
-
-
-def select_video_format(
+def select_video_formats(
     url: str,
     platform: str,
     *,
     use_cookies: bool = False,
-) -> tuple[dict | None, SelectStatus]:
+) -> tuple[list[dict], SelectStatus]:
     logger.debug(
         "Searching for the best video format (cookies=%s): %s",
         use_cookies,
         url,
     )
 
-    saw_extract_ok = False
-    last_error: Exception | None = None
+    try:
+        with yt_dlp.YoutubeDL({**_build_opts(platform, use_cookies=use_cookies), "format": "bv*"}) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception:
+        logger.exception("Video selecting error (cookies=%s):", use_cookies)
+        return [], SelectStatus.FAILED
 
-    for fmt in _video_format_ladder(platform, url):
-        ydl_opts = {
-            **_build_opts(platform, use_cookies=use_cookies),
-            "format": fmt,
-            "merge_output_format": "mp4",
-        }
+    # Reverse yt-dlp's format order so each codec group starts with the best quality.
+    formats = list(reversed(info.get("formats") or [info]))
+    videos = [fmt for fmt in formats if fmt.get("vcodec") not in (None, "", "none")]
+    audios = [fmt for fmt in formats if fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "", "none")]
+    candidates = []
+    saw_playable_format = False
 
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                selected = list(ydl.format_selector(info))
-                if not selected:
-                    continue
+    for video in sorted(videos, key=lambda fmt: is_h264(fmt["vcodec"]), reverse=True):
+        audio_options = audios if video.get("acodec") == "none" and audios else [None]
+        for audio in audio_options:
+            saw_playable_format = True
+            streams = [video, audio] if audio is not None else [video]
+            filesize = _selection_size(streams)
+            if filesize is None or filesize <= MAX_VIDEO_SIZE:
+                candidates.append({
+                    "format_id": _format_id_from_selection(streams),
+                    "resolution": video.get("resolution") or (
+                        f"{video['height']}p" if video.get("height") else None
+                    ),
+                    "vcodec": video["vcodec"],
+                })
 
-                saw_extract_ok = True
-                file_size = _selection_size(selected)
-                file_resolution = _selection_resolution(selected)
-                format_id = _format_id_from_selection(selected)
-
-                chosen = {
-                    "format_id": format_id,
-                    "resolution": file_resolution,
-                    "filesize": file_size,
-                    "vcodec": _selection_vcodec(selected),
-                }
-                if file_size and file_size <= MAX_VIDEO_SIZE:
-                    return chosen, SelectStatus.OK
-
-                if file_size is None:
-                    # Size unknown — allow download attempt at this quality.
-                    return chosen, SelectStatus.OK
-
-                logger.warning(
-                    "Too big video (%s - %.3f MB, fmt=%s): %s",
-                    file_resolution,
-                    file_size / 1024 / 1024,
-                    format_id,
-                    url,
-                )
-
-        except yt_dlp.utils.DownloadError as exc:
-            last_error = exc
-            msg = str(exc).lower()
-            # Format missing for this selector — try next ladder step.
-            if "requested format is not available" in msg or "format is not available" in msg:
-                logger.debug("Format not available (%s), trying next: %s", fmt, url)
-                continue
-            # Auth / extract failures — no point trying other format strings.
-            logger.exception("Video selecting error (cookies=%s):", use_cookies)
-            return None, SelectStatus.FAILED
-        except Exception:
-            logger.exception("Unexpected video select error (cookies=%s):", use_cookies)
-            return None, SelectStatus.FAILED
-
-    if saw_extract_ok:
-        return None, SelectStatus.TOO_LARGE
-
-    if last_error is not None:
-        logger.error("Video selecting failed (cookies=%s): %s", use_cookies, last_error)
-    return None, SelectStatus.FAILED
+    if candidates:
+        return candidates, SelectStatus.OK
+    return [], SelectStatus.TOO_LARGE if saw_playable_format else SelectStatus.FAILED
 
 
 def select_audio_info(
@@ -257,6 +179,26 @@ def select_audio_info(
 
 def download_video(
     url: str,
+    candidates: list[dict],
+    platform: str,
+    *,
+    use_cookies: bool = False,
+) -> tuple[str | None, dict | None]:
+    for selected_format in candidates:
+        filename = _download_video_format(url, selected_format, platform, use_cookies=use_cookies)
+        if not filename:
+            break
+        if os.path.getsize(filename) <= MAX_VIDEO_SIZE:
+            return filename, selected_format
+
+        logger.warning("Downloaded video exceeds the size limit (fmt=%s): %s", selected_format["format_id"], url)
+        os.remove(filename)
+
+    return None, None
+
+
+def _download_video_format(
+    url: str,
     selected_format: dict,
     platform: str,
     *,
@@ -269,17 +211,14 @@ def download_video(
         "format": selected_format["format_id"],
         "merge_output_format": "mp4",
     }
+    if is_h264(selected_format["vcodec"]):
+        ydl_opts["postprocessors"] = [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}]
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-            # After merge, extension is often mp4 even if prepare_filename used other ext.
-            base, ext = os.path.splitext(filename)
-            if ext.lower() != ".mp4":
-                mp4_name = base + ".mp4"
-                if os.path.exists(mp4_name):
-                    filename = mp4_name
+            downloaded = (info.get("requested_downloads") or [info])[0]
+            filename = downloaded.get("filepath") or ydl.prepare_filename(downloaded)
     except yt_dlp.utils.DownloadError:
         logger.exception(
             "Video download error from %s (cookies=%s)",

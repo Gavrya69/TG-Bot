@@ -13,8 +13,9 @@ from services.downloader import (
     SelectStatus,
     download_audio,
     download_video,
+    is_h264,
     select_audio_info,
-    select_video_format,
+    select_video_formats,
 )
 
 router = Router()
@@ -71,9 +72,9 @@ async def start_video_download(callback: CallbackQuery) -> None:
         await callback.message.edit_text("Unknown platform")
         return
 
-    selected_format, status = await loop.run_in_executor(
+    candidates, status = await loop.run_in_executor(
         None,
-        partial(select_video_format, url, platform, use_cookies=False),
+        partial(select_video_formats, url, platform, use_cookies=False),
     )
     use_cookies = False
 
@@ -87,18 +88,18 @@ async def start_video_download(callback: CallbackQuery) -> None:
         await callback.message.edit_text(
             "Обычная загрузка не удалась.\nНачинаю скачивание через cookies..."
         )
-        selected_format, status = await loop.run_in_executor(
+        candidates, status = await loop.run_in_executor(
             None,
-            partial(select_video_format, url, platform, use_cookies=True),
+            partial(select_video_formats, url, platform, use_cookies=True),
         )
         use_cookies = True
 
-    if status == SelectStatus.TOO_LARGE or selected_format is None:
+    if not candidates:
         logger.warning("Video download is not possible (%s): %s", status, url)
         await callback.message.edit_text("Video download is not possible")
         return
 
-    file_resolution = selected_format.get("resolution") or "unknown resolution"
+    file_resolution = candidates[0].get("resolution") or "unknown resolution"
 
     logger.debug(
         "Downloading video (%s, cookies=%s): %s",
@@ -108,9 +109,9 @@ async def start_video_download(callback: CallbackQuery) -> None:
     )
     await callback.message.edit_text(f"Downloading video...\n{file_resolution}")
 
-    filename = await loop.run_in_executor(
+    filename, selected_format = await loop.run_in_executor(
         None,
-        partial(download_video, url, selected_format, platform, use_cookies=use_cookies),
+        partial(download_video, url, candidates, platform, use_cookies=use_cookies),
     )
 
     # Select worked without cookies, but download failed — retry with cookies once.
@@ -120,18 +121,17 @@ async def start_video_download(callback: CallbackQuery) -> None:
             await callback.message.edit_text(
                 "Обычная загрузка не удалась.\nНачинаю скачивание через cookies..."
             )
-            selected_format, status = await loop.run_in_executor(
+            candidates, _ = await loop.run_in_executor(
                 None,
-                partial(select_video_format, url, platform, use_cookies=True),
+                partial(select_video_formats, url, platform, use_cookies=True),
             )
-            if selected_format is not None and status == SelectStatus.OK:
-                file_resolution = selected_format.get("resolution") or file_resolution
-                filename = await loop.run_in_executor(
+            if candidates:
+                filename, selected_format = await loop.run_in_executor(
                     None,
                     partial(
                         download_video,
                         url,
-                        selected_format,
+                        candidates,
                         platform,
                         use_cookies=True,
                     ),
@@ -141,7 +141,7 @@ async def start_video_download(callback: CallbackQuery) -> None:
             await callback.message.edit_text(_cookies_need_update_text(reason))
             return
 
-    if not filename:
+    if not filename or selected_format is None:
         if use_cookies:
             await callback.message.edit_text(_cookies_need_update_text("session_expired"))
         else:
@@ -150,15 +150,11 @@ async def start_video_download(callback: CallbackQuery) -> None:
 
     await callback.message.edit_text("Sending video...")
 
-    vcodec = selected_format.get("vcodec") or ""
-    caption = f"Your video ({file_resolution})"
-    if vcodec:
-        caption = f"{caption}\n{vcodec}"
-    # Telegram plays H.264 inline. AV1 and VP9 are sent as a file so the pixels stay intact.
-    send_as_file = not vcodec.startswith("avc")
-
+    file_resolution = selected_format.get("resolution") or "unknown resolution"
+    vcodec = selected_format["vcodec"]
+    caption = f"Your video ({file_resolution})\n{vcodec}"
     try:
-        if send_as_file:
+        if not is_h264(vcodec):
             await callback.message.answer_document(
                 document=FSInputFile(filename),
                 caption=caption,
